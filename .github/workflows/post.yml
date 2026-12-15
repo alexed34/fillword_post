@@ -1,0 +1,69 @@
+name: Post to Telegram
+
+on:
+  schedule:
+    - cron: '0 4 * * *'   # 07:00 MSK
+    - cron: '0 14 * * *'  # 17:00 MSK
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Слот публикации'
+        required: true
+        default: 'post_1'
+        type: choice
+        options:
+          - post_1
+          - post_2
+      dry_run:
+        description: 'Только проверить выбор изображения и текста'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: telegram-posting
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      POST_SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.slot || (github.event.schedule == '0 4 * * *' && 'post_1' || 'post_2') }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Publish next image
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: python scripts/post.py
+
+      - name: Commit posting state
+        if: success() && env.DRY_RUN != 'true'
+        run: |
+          if git diff --quiet -- state/posted.json; then
+            echo "Состояние не изменилось."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/posted.json
+          git commit -m "Update Telegram posting state"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
