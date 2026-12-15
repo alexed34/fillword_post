@@ -17,6 +17,10 @@ from typing import Any
 import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES_DIR = ROOT / "images"
 TEXTS_DIR = ROOT / "texts"
@@ -33,6 +37,11 @@ MAX_RESIZE_SIDE = 2560
 
 class PostingError(RuntimeError):
     """A user-facing error that should stop the workflow."""
+
+
+def report_error(message: str) -> None:
+    print(f"::error::{message}")
+    print(message, file=sys.stderr)
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -306,16 +315,17 @@ def send_photo(token: str, channel_id: str, image_path: Path, caption: str) -> i
 def main() -> int:
     slot = os.getenv("POST_SLOT", "").strip()
     if slot not in {"post_1", "post_2"}:
-        print("POST_SLOT должен быть 'post_1' или 'post_2'", file=sys.stderr)
+        report_error("POST_SLOT должен быть 'post_1' или 'post_2'")
         return 2
 
     dry_run = env_bool("DRY_RUN")
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     channel_id = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
     if not dry_run and (not token or not channel_id):
-        print(
-            "Не заданы TELEGRAM_BOT_TOKEN и/или TELEGRAM_CHANNEL_ID",
-            file=sys.stderr,
+        report_error(
+            "Не заданы TELEGRAM_BOT_TOKEN и/или TELEGRAM_CHANNEL_ID. "
+            "Добавьте оба значения в Settings -> Secrets and variables -> "
+            "Actions -> Secrets."
         )
         return 2
 
@@ -363,5 +373,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except PostingError as exc:
-        print(f"Ошибка: {exc}", file=sys.stderr)
+        report_error(f"Ошибка: {exc}")
         raise SystemExit(1)
