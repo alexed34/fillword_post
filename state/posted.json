@@ -1,5 +1,9 @@
 {
-  "version": 1,
+  "version": 2,
   "posted": [],
-  "last_caption": {}
+  "last_caption": {},
+  "caption_usage": {
+    "post_1": [],
+    "post_2": []
+  }
 }

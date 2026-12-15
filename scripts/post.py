@@ -53,7 +53,12 @@ def natural_key(path: Path) -> tuple[Any, ...]:
 
 def load_state() -> dict[str, Any]:
     if not STATE_PATH.exists():
-        return {"version": 1, "posted": [], "last_caption": {}}
+        return {
+            "version": 2,
+            "posted": [],
+            "last_caption": {},
+            "caption_usage": {"post_1": [], "post_2": []},
+        }
 
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
@@ -71,9 +76,24 @@ def load_state() -> dict[str, Any]:
     if not isinstance(last_caption, dict):
         raise PostingError(f"В {STATE_PATH} поле 'last_caption' должно быть объектом")
 
+    caption_usage = data.get("caption_usage")
+    if caption_usage is None:
+        caption_usage = {"post_1": [], "post_2": []}
+    if not isinstance(caption_usage, dict):
+        raise PostingError(f"В {STATE_PATH} поле 'caption_usage' должно быть объектом")
+
+    for slot in ("post_1", "post_2"):
+        used = caption_usage.get(slot, [])
+        if not isinstance(used, list):
+            raise PostingError(
+                f"В {STATE_PATH} поле 'caption_usage.{slot}' должно быть списком"
+            )
+        caption_usage[slot] = [str(item) for item in used]
+
     data["posted"] = posted
     data["last_caption"] = last_caption
-    data.setdefault("version", 1)
+    data["caption_usage"] = caption_usage
+    data["version"] = 2
     return data
 
 
@@ -87,9 +107,9 @@ def save_state(state: dict[str, Any]) -> None:
     temp_path.replace(STATE_PATH)
 
 
-def find_next_image(posted: set[str]) -> Path | None:
+def find_next_image(posted: set[str]) -> tuple[Path | None, bool]:
     if not IMAGES_DIR.is_dir():
-        return None
+        return None, False
 
     images = [
         path
@@ -97,11 +117,15 @@ def find_next_image(posted: set[str]) -> Path | None:
         if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
     ]
     images.sort(key=lambda path: (natural_key(path), path.name.lower()))
+    if not images:
+        return None, False
 
     for image in images:
         if image.name not in posted:
-            return image
-    return None
+            return image, False
+
+    # Все изображения уже отправлены — начинаем новый круг.
+    return images[0], True
 
 
 def find_text_file(slot: str) -> Path:
@@ -113,7 +137,11 @@ def find_text_file(slot: str) -> Path:
     raise PostingError(f"Не найден файл с текстами: {paths}")
 
 
-def choose_caption(slot: str, last_caption: dict[str, Any]) -> tuple[str, str]:
+def choose_caption(
+    slot: str,
+    last_caption: dict[str, Any],
+    caption_usage: dict[str, Any],
+) -> tuple[str, str, list[str]]:
     text_path = find_text_file(slot)
 
     try:
@@ -123,24 +151,55 @@ def choose_caption(slot: str, last_caption: dict[str, Any]) -> tuple[str, str]:
     except OSError as exc:
         raise PostingError(f"Не удалось прочитать {text_path}: {exc}") from exc
 
-    variants = [line.strip() for line in lines if line.strip()]
+    variants: list[str] = []
+    seen_hashes: set[str] = set()
+    for line in lines:
+        caption = line.strip()
+        if not caption:
+            continue
+        digest = caption_hash(caption)
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        variants.append(caption)
+
     if not variants:
         raise PostingError(f"В файле {text_path} нет непустых строк с текстом")
 
-    last = last_caption.get(slot)
-    candidates = variants
-    if isinstance(last, str) and len(variants) > 1:
-        without_last = [line for line in variants if caption_hash(line) != last]
-        if without_last:
-            candidates = without_last
+    all_hashes = {caption_hash(line) for line in variants}
+    used_hashes = {
+        str(item)
+        for item in caption_usage.get(slot, [])
+        if isinstance(item, str)
+    }
+    used_hashes &= all_hashes
+    available = [
+        line for line in variants if caption_hash(line) not in used_hashes
+    ]
 
-    caption = secrets.choice(candidates)
+    if not available:
+        print(f"Все фразы для слота {slot} использованы. Начинаю новый круг.")
+        used_hashes = set()
+        available = variants
+
+    last = last_caption.get(slot)
+    if isinstance(last, str) and len(available) > 1:
+        without_last = [
+            line for line in available if caption_hash(line) != last
+        ]
+        if without_last:
+            available = without_last
+
+    caption = secrets.choice(available)
     if len(caption) > CAPTION_LIMIT:
         raise PostingError(
             f"Текст для слота {slot} длиннее {CAPTION_LIMIT} символов "
             f"({len(caption)}). Telegram не примет такую подпись."
         )
-    return caption, caption_hash(caption)
+
+    chosen_hash = caption_hash(caption)
+    used_hashes.add(chosen_hash)
+    return caption, chosen_hash, sorted(used_hashes)
 
 
 def prepare_photo(image_path: Path, temp_dir: Path) -> Path:
@@ -262,12 +321,20 @@ def main() -> int:
 
     state = load_state()
     posted = {str(name) for name in state["posted"]}
-    image = find_next_image(posted)
+    image, restart_images = find_next_image(posted)
     if image is None:
-        print("Нет новых изображений для публикации.")
+        print("В папке images/ нет изображений.")
         return 0
 
-    caption, caption_digest = choose_caption(slot, state["last_caption"])
+    if restart_images:
+        print("Все изображения опубликованы. Начинаю новый круг.")
+        state["posted"] = []
+
+    caption, caption_digest, used_captions = choose_caption(
+        slot,
+        state["last_caption"],
+        state["caption_usage"],
+    )
     print(f"Слот: {slot}")
     print(f"Изображение: {image.name}")
     print(f"Текст: {caption}")
@@ -286,6 +353,7 @@ def main() -> int:
 
     state["posted"].append(image.name)
     state["last_caption"][slot] = caption_digest
+    state["caption_usage"][slot] = used_captions
     save_state(state)
     print(f"Опубликовано. message_id={message_id}")
     return 0
