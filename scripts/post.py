@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the next image from images/ to Telegram with a random caption."""
+"""Publish the next image from images/ to Telegram and MAX with a random caption."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import secrets
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,12 @@ PHOTO_SIZE_TARGET = 9 * 1024 * 1024
 MAX_DIMENSION_SUM = 10_000
 MAX_ASPECT_RATIO = 20
 MAX_RESIZE_SIDE = 2560
+
+MAX_API_BASE = "https://platform-api2.max.ru"
+MAX_UPLOAD_TIMEOUT = 120
+MAX_ATTACHMENT_RETRY_DELAYS = (3, 10, 30)
+PLATFORM_CHOICES = ("both", "telegram", "max")
+PLATFORM_NAMES = {"telegram": "Telegram", "max": "MAX"}
 
 
 class PostingError(RuntimeError):
@@ -60,13 +67,30 @@ def natural_key(path: Path) -> tuple[Any, ...]:
     return tuple(int(part) if part.isdigit() else part for part in parts)
 
 
+def make_pending(
+    image_name: str,
+    slot: str,
+    caption: str,
+    digest: str,
+    delivered: list[str],
+) -> dict[str, Any]:
+    return {
+        "image": image_name,
+        "slot": slot,
+        "caption": caption,
+        "caption_hash": digest,
+        "delivered": sorted(delivered),
+    }
+
+
 def load_state() -> dict[str, Any]:
     if not STATE_PATH.exists():
         return {
-            "version": 2,
+            "version": 3,
             "posted": [],
             "last_caption": {},
             "caption_usage": {"post_1": [], "post_2": []},
+            "pending": None,
         }
 
     try:
@@ -99,10 +123,40 @@ def load_state() -> dict[str, Any]:
             )
         caption_usage[slot] = [str(item) for item in used]
 
+    pending = data.get("pending")
+    if pending is not None:
+        if not isinstance(pending, dict):
+            raise PostingError(f"В {STATE_PATH} поле 'pending' должно быть объектом или null")
+        image_name = pending.get("image")
+        caption = pending.get("caption")
+        pending_slot = pending.get("slot")
+        delivered = pending.get("delivered", [])
+        if not isinstance(image_name, str) or not image_name:
+            raise PostingError(f"В {STATE_PATH} поле 'pending.image' должно быть строкой")
+        if not isinstance(caption, str):
+            raise PostingError(f"В {STATE_PATH} поле 'pending.caption' должно быть строкой")
+        if pending_slot not in {"post_1", "post_2"}:
+            raise PostingError(
+                f"В {STATE_PATH} поле 'pending.slot' должно быть 'post_1' или 'post_2'"
+            )
+        if not isinstance(delivered, list):
+            raise PostingError(f"В {STATE_PATH} поле 'pending.delivered' должно быть списком")
+        delivered_names = [
+            str(item) for item in delivered if str(item) in PLATFORM_NAMES
+        ]
+        pending = make_pending(
+            image_name=image_name,
+            slot=str(pending_slot),
+            caption=caption,
+            digest=caption_hash(caption),
+            delivered=delivered_names,
+        )
+
     data["posted"] = posted
     data["last_caption"] = last_caption
     data["caption_usage"] = caption_usage
-    data["version"] = 2
+    data["pending"] = pending
+    data["version"] = 3
     return data
 
 
@@ -203,7 +257,7 @@ def choose_caption(
     if len(caption) > CAPTION_LIMIT:
         raise PostingError(
             f"Текст для слота {slot} длиннее {CAPTION_LIMIT} символов "
-            f"({len(caption)}). Telegram не примет такую подпись."
+            f"({len(caption)}). Telegram и MAX не примут такую подпись."
         )
 
     chosen_hash = caption_hash(caption)
@@ -212,7 +266,7 @@ def choose_caption(
 
 
 def prepare_photo(image_path: Path, temp_dir: Path) -> Path:
-    """Return a Telegram-friendly photo, converting it when necessary."""
+    """Return a Telegram/MAX-friendly photo, converting it when necessary."""
 
     try:
         with Image.open(image_path) as raw:
@@ -264,8 +318,7 @@ def prepare_photo(image_path: Path, temp_dir: Path) -> Path:
                 or output_ratio > MAX_ASPECT_RATIO
             ):
                 raise PostingError(
-                    f"Изображение {image_path.name} имеет неподходящие пропорции "
-                    f"для Telegram"
+                    f"Изображение {image_path.name} имеет неподходящие пропорции"
                 )
 
             print(
@@ -279,7 +332,7 @@ def prepare_photo(image_path: Path, temp_dir: Path) -> Path:
         raise PostingError(f"Ошибка чтения изображения {image_path}: {exc}") from exc
 
 
-def send_photo(token: str, channel_id: str, image_path: Path, caption: str) -> int | None:
+def send_telegram(token: str, channel_id: str, image_path: Path, caption: str) -> int | None:
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
     mime_type = mimetypes.guess_type(image_path.name)[0] or "image/jpeg"
 
@@ -298,6 +351,8 @@ def send_photo(token: str, channel_id: str, image_path: Path, caption: str) -> i
         payload = response.json()
     except ValueError:
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
 
     if not response.ok or not payload.get("ok"):
         description = payload.get("description") or response.text[:500] or "без описания"
@@ -312,60 +367,272 @@ def send_photo(token: str, channel_id: str, image_path: Path, caption: str) -> i
     return None
 
 
+class MaxAttachmentNotReady(PostingError):
+    """MAX still processes the uploaded file; the send should be retried."""
+
+
+def _max_json(response: requests.Response, action: str) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    if not response.ok or payload.get("code"):
+        detail = payload.get("message") or response.text[:500] or "без описания"
+        error_text = (
+            f"MAX API вернул ошибку {response.status_code} ({action}): {detail}"
+        )
+        if payload.get("code") == "attachment.not.ready":
+            raise MaxAttachmentNotReady(error_text)
+        raise PostingError(error_text)
+    return payload
+
+
+def send_max(token: str, chat_id: str, image_path: Path, caption: str) -> str | None:
+    mime_type = mimetypes.guess_type(image_path.name)[0] or "image/jpeg"
+    headers = {"Authorization": token}
+
+    try:
+        slot_response = requests.post(
+            f"{MAX_API_BASE}/uploads",
+            params={"type": "image"},
+            headers=headers,
+            timeout=60,
+        )
+    except requests.RequestException as exc:
+        raise PostingError(f"Сетевая ошибка при обращении к MAX: {exc}") from exc
+
+    slot_payload = _max_json(slot_response, "upload slot")
+    upload_url = slot_payload.get("url")
+    if not isinstance(upload_url, str) or not upload_url:
+        raise PostingError("MAX API не вернул URL для загрузки изображения")
+
+    with image_path.open("rb") as photo:
+        try:
+            upload_response = requests.post(
+                upload_url,
+                headers=headers,
+                files={"data": (image_path.name, photo, mime_type)},
+                timeout=MAX_UPLOAD_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise PostingError(f"Сетевая ошибка при загрузке изображения в MAX: {exc}") from exc
+
+    upload_payload = _max_json(upload_response, "image upload")
+    photo_token: str | None = None
+    photos = upload_payload.get("photos")
+    if isinstance(photos, dict):
+        for info in photos.values():
+            if isinstance(info, dict) and isinstance(info.get("token"), str):
+                photo_token = info["token"]
+                break
+            if isinstance(info, str) and info:
+                photo_token = info
+                break
+    if not photo_token and isinstance(upload_payload.get("token"), str):
+        photo_token = upload_payload["token"]
+    if not photo_token:
+        raise PostingError("MAX API не вернул токен загруженного изображения")
+
+    message_body = {
+        "text": caption,
+        "attachments": [
+            {"type": "image", "payload": {"token": photo_token}}
+        ],
+        "notify": True,
+    }
+    message_payload: dict[str, Any] = {}
+    delays: list[int | None] = [None, *MAX_ATTACHMENT_RETRY_DELAYS]
+    for attempt, delay in enumerate(delays):
+        if delay is not None:
+            print(f"MAX ещё обрабатывает изображение, повтор через {delay} с...")
+            time.sleep(delay)
+        try:
+            message_response = requests.post(
+                f"{MAX_API_BASE}/messages",
+                params={"chat_id": chat_id},
+                headers=headers,
+                json=message_body,
+                timeout=90,
+            )
+        except requests.RequestException as exc:
+            raise PostingError(
+                f"Сетевая ошибка при отправке сообщения в MAX: {exc}"
+            ) from exc
+        try:
+            message_payload = _max_json(message_response, "send message")
+            break
+        except MaxAttachmentNotReady:
+            if attempt == len(delays) - 1:
+                raise
+
+    message = message_payload.get("message")
+    if isinstance(message, dict):
+        body = message.get("body")
+        inner = body if isinstance(body, dict) else message
+        mid = inner.get("mid")
+        if isinstance(mid, str):
+            return mid
+    return None
+
+
 def main() -> int:
     slot = os.getenv("POST_SLOT", "").strip()
     if slot not in {"post_1", "post_2"}:
         report_error("POST_SLOT должен быть 'post_1' или 'post_2'")
         return 2
 
-    dry_run = env_bool("DRY_RUN")
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    channel_id = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
-    if not dry_run and (not token or not channel_id):
-        report_error(
-            "Не заданы TELEGRAM_BOT_TOKEN и/или TELEGRAM_CHANNEL_ID. "
-            "Добавьте оба значения в Settings -> Secrets and variables -> "
-            "Actions -> Secrets."
-        )
+    platforms = os.getenv("POST_PLATFORMS", "both").strip().lower() or "both"
+    if platforms not in PLATFORM_CHOICES:
+        report_error("POST_PLATFORMS должен быть 'both', 'telegram' или 'max'")
         return 2
 
+    dry_run = env_bool("DRY_RUN")
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    channel_id = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+    max_token = os.getenv("MAX_BOT_TOKEN", "").strip()
+    max_chat_id = os.getenv("MAX_CHAT_ID", "").strip()
+    tg_ready = bool(tg_token and channel_id)
+    max_ready = bool(max_token and max_chat_id)
+
+    targets: list[str] = []
+    if platforms in {"both", "telegram"}:
+        if not tg_ready and not dry_run:
+            report_error(
+                "Не заданы TELEGRAM_BOT_TOKEN и/или TELEGRAM_CHANNEL_ID. "
+                "Добавьте оба значения в Settings -> Secrets and variables -> "
+                "Actions -> Secrets."
+            )
+            return 2
+        targets.append("telegram")
+
+    if platforms in {"both", "max"}:
+        if max_ready:
+            targets.append("max")
+        elif platforms == "max" and not dry_run:
+            report_error(
+                "Не заданы MAX_BOT_TOKEN и/или MAX_CHAT_ID. "
+                "Добавьте оба значения в Settings -> Secrets and variables -> "
+                "Actions -> Secrets."
+            )
+            return 2
+        else:
+            print(
+                "MAX пропущен: не заданы MAX_BOT_TOKEN и/или MAX_CHAT_ID. "
+                "Добавьте оба значения в Secrets, чтобы публиковать и в MAX."
+            )
+
     state = load_state()
-    posted = {str(name) for name in state["posted"]}
-    image, restart_images = find_next_image(posted)
-    if image is None:
-        print("В папке images/ нет изображений.")
-        return 0
+    pending = state.get("pending")
 
-    if restart_images:
-        print("Все изображения опубликованы. Начинаю новый круг.")
-        state["posted"] = []
+    if pending:
+        image = IMAGES_DIR / pending["image"]
+        if not image.is_file():
+            raise PostingError(
+                f"Незавершённая публикация ссылается на отсутствующий файл: {image}"
+            )
+        caption = pending["caption"]
+        caption_digest = pending["caption_hash"]
+        pending_slot = pending["slot"]
+        used_captions = sorted(
+            set(state["caption_usage"].get(pending_slot, [])) | {caption_digest}
+        )
+        delivered = set(pending["delivered"])
+        restart_images = False
+        print(
+            "Найдена незавершённая публикация: "
+            f"{image.name}, уже доставлено: {', '.join(sorted(delivered)) or 'никому'}."
+        )
+    else:
+        posted = {str(name) for name in state["posted"]}
+        image, restart_images = find_next_image(posted)
+        if image is None:
+            print("В папке images/ нет изображений.")
+            return 0
 
-    caption, caption_digest, used_captions = choose_caption(
-        slot,
-        state["last_caption"],
-        state["caption_usage"],
-    )
-    print(f"Слот: {slot}")
+        caption, caption_digest, used_captions = choose_caption(
+            slot,
+            state["last_caption"],
+            state["caption_usage"],
+        )
+        pending_slot = slot
+        delivered = set()
+
+    remaining = [platform for platform in targets if platform not in delivered]
+    print(f"Слот: {pending_slot}")
     print(f"Изображение: {image.name}")
     print(f"Текст: {caption}")
+    print(f"Платформы: {', '.join(targets) or 'нет'}")
+    if delivered:
+        print(f"Уже доставлено: {', '.join(sorted(delivered))}")
 
-    with tempfile.TemporaryDirectory(prefix="telegram-photo-") as temp_dir:
+    if dry_run:
+        print("DRY_RUN=true: публикация пропущена, состояние не изменено.")
+        return 0
+
+    if not remaining:
+        print("Все выбранные платформы уже получили этот пост.")
+
+    with tempfile.TemporaryDirectory(prefix="post-photo-") as temp_dir:
         prepared_image = prepare_photo(image, Path(temp_dir))
-        if dry_run:
-            print("DRY_RUN=true: публикация пропущена, состояние не изменено.")
-            return 0
-        message_id = send_photo(
-            token=token,
-            channel_id=channel_id,
-            image_path=prepared_image,
-            caption=caption,
-        )
+
+        if restart_images:
+            print("Все изображения опубликованы. Начинаю новый круг.")
+            state["posted"] = []
+
+        new_delivered = list(delivered)
+        for platform in remaining:
+            try:
+                if platform == "telegram":
+                    message_id = send_telegram(
+                        token=tg_token,
+                        channel_id=channel_id,
+                        image_path=prepared_image,
+                        caption=caption,
+                    )
+                else:
+                    message_id = send_max(
+                        token=max_token,
+                        chat_id=max_chat_id,
+                        image_path=prepared_image,
+                        caption=caption,
+                    )
+            except PostingError as exc:
+                if new_delivered != list(delivered) or pending is None and new_delivered:
+                    state["pending"] = make_pending(
+                        image_name=image.name,
+                        slot=pending_slot,
+                        caption=caption,
+                        digest=caption_digest,
+                        delivered=new_delivered,
+                    )
+                    save_state(state)
+                done = ", ".join(PLATFORM_NAMES[name] for name in sorted(new_delivered)) or "ничего"
+                raise PostingError(
+                    f"{exc} (доставлено: {done}; повторный запуск дошлёт остальное без дублей)"
+                ) from exc
+
+            new_delivered.append(platform)
+            print(f"{PLATFORM_NAMES[platform]}: опубликовано, id={message_id}")
+
+            if len(remaining) > 1 or pending is not None:
+                state["pending"] = make_pending(
+                    image_name=image.name,
+                    slot=pending_slot,
+                    caption=caption,
+                    digest=caption_digest,
+                    delivered=new_delivered,
+                )
+                save_state(state)
 
     state["posted"].append(image.name)
-    state["last_caption"][slot] = caption_digest
-    state["caption_usage"][slot] = used_captions
+    state["last_caption"][pending_slot] = caption_digest
+    state["caption_usage"][pending_slot] = used_captions
+    state["pending"] = None
     save_state(state)
-    print(f"Опубликовано. message_id={message_id}")
+    print("Публикация завершена.")
     return 0
 
 
