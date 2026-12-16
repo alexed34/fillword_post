@@ -12,5 +12,13 @@
     ],
     "post_2": []
   },
-  "pending": null
+  "pending": {
+    "image": "fillword_1000_(12).png",
+    "slot": "post_1",
+    "caption": "Включаем голову: утренний английский филворд.",
+    "caption_hash": "de761b90608613c6daffed8989d11e8d8bb0e4a8fff61accb8043feca56f78e1",
+    "delivered": [
+      "telegram"
+    ]
+  }
 }
