@@ -4,3 +4,4 @@ __pycache__/
 *.py[cod]
 .DS_Store
 Thumbs.db
+ca_bundle.pem
