@@ -2,8 +2,8 @@ name: Post to Telegram and MAX
 
 on:
   schedule:
-    - cron: '0 4 * * *'   # 07:00 MSK
-    - cron: '0 14 * * *'  # 17:00 MSK
+    - cron: '54 3 * * *'   # 06:54 MSK
+    - cron: '54 13 * * *'  # 16:54 MSK
   workflow_dispatch:
     inputs:
       slot:
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      POST_SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.slot || (github.event.schedule == '0 4 * * *' && 'post_1' || 'post_2') }}
+      POST_SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.slot || (github.event.schedule == '54 3 * * *' && 'post_1' || 'post_2') }}
       POST_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.platforms || 'both' }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
 
