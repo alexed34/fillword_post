@@ -1,24 +1,18 @@
 {
   "version": 3,
   "posted": [
-    "fillword_1000_(11).png"
+    "fillword_1000_(11).png",
+    "fillword_1000_(12).png"
   ],
   "last_caption": {
-    "post_1": "ab42b6ff3ba9dc8fb8168275a643f0dd31380da13d6c4dd0d51e59d25f72f01b"
+    "post_1": "de761b90608613c6daffed8989d11e8d8bb0e4a8fff61accb8043feca56f78e1"
   },
   "caption_usage": {
     "post_1": [
-      "ab42b6ff3ba9dc8fb8168275a643f0dd31380da13d6c4dd0d51e59d25f72f01b"
+      "ab42b6ff3ba9dc8fb8168275a643f0dd31380da13d6c4dd0d51e59d25f72f01b",
+      "de761b90608613c6daffed8989d11e8d8bb0e4a8fff61accb8043feca56f78e1"
     ],
     "post_2": []
   },
-  "pending": {
-    "image": "fillword_1000_(12).png",
-    "slot": "post_1",
-    "caption": "Включаем голову: утренний английский филворд.",
-    "caption_hash": "de761b90608613c6daffed8989d11e8d8bb0e4a8fff61accb8043feca56f78e1",
-    "delivered": [
-      "telegram"
-    ]
-  }
+  "pending": null
 }
