@@ -2,8 +2,8 @@ name: Post to Telegram and MAX
 
 on:
   schedule:
-    - cron: '54 3 * * *'   # 06:54 MSK
-    - cron: '54 13 * * *'  # 16:54 MSK
+    - cron: '54 1 * * *'   # 06:54 MSK
+    - cron: '54 8 * * *'  # 16:54 MSK
   workflow_dispatch:
     inputs:
       slot:
